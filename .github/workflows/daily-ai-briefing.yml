@@ -14,6 +14,14 @@ on:
         options:
           - "false"
           - "true"
+      resend_latest:
+        description: "Re-send the latest saved digest (tests email layout without using search quota)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
 
 permissions:
   contents: write
@@ -49,6 +57,7 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          RESEND_LATEST: ${{ inputs.resend_latest || 'false' }}
         run: python scripts/generate_briefing.py
 
       - name: Commit saved digest to repository

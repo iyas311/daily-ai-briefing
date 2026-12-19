@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
 import os
+import re
 import smtplib
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 
-import markdown
 from google import genai
 from google.genai import types
 
@@ -25,6 +27,19 @@ MAX_PREVIOUS_CHARS = 6000
 MAX_TAVILY_CALLS = 8
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+# Visual styling per section keyword (accent border, badge bg, badge text, label prefix)
+SECTION_STYLES: list[tuple[tuple[str, ...], dict[str, str]]] = [
+    (("top headlines", "tl;dr"), {"accent": "#4f46e5", "bg": "#eef2ff", "badge_bg": "#e0e7ff", "badge_fg": "#3730a3", "icon": "&#9889;", "tag": "TL;DR"}),
+    (("new ai technologies", "releases"), {"accent": "#0284c7", "bg": "#ffffff", "badge_bg": "#e0f2fe", "badge_fg": "#075985", "icon": "&#128640;", "tag": "RELEASES"}),
+    (("devops", "infrastructure"), {"accent": "#0d9488", "bg": "#ffffff", "badge_bg": "#ccfbf1", "badge_fg": "#115e59", "icon": "&#9881;&#65039;", "tag": "DEVOPS"}),
+    (("ai engineering", "ai-dlc"), {"accent": "#7c3aed", "bg": "#ffffff", "badge_bg": "#ede9fe", "badge_fg": "#5b21b6", "icon": "&#129504;", "tag": "AI-DLC"}),
+    (("software factories", "agentic workflows"), {"accent": "#ea580c", "bg": "#ffffff", "badge_bg": "#ffedd5", "badge_fg": "#9a3412", "icon": "&#127981;", "tag": "FACTORIES"}),
+    (("notable ai people", "perspectives"), {"accent": "#db2777", "bg": "#ffffff", "badge_bg": "#fce7f3", "badge_fg": "#9d174d", "icon": "&#128100;", "tag": "PEOPLE"}),
+    (("worth trying", "actionable"), {"accent": "#16a34a", "bg": "#f0fdf4", "badge_bg": "#dcfce7", "badge_fg": "#166534", "icon": "&#9989;", "tag": "TRY TODAY"}),
+    (("sources",), {"accent": "#64748b", "bg": "#f8fafc", "badge_bg": "#e2e8f0", "badge_fg": "#334155", "icon": "&#128279;", "tag": "SOURCES"}),
+]
+DEFAULT_SECTION_STYLE = {"accent": "#334155", "bg": "#ffffff", "badge_bg": "#f1f5f9", "badge_fg": "#334155", "icon": "&#8226;", "tag": "UPDATE"}
 
 
 def load_recent_digests(current_date: str) -> str:
@@ -145,6 +160,7 @@ def make_tavily_tool(tavily_api_key: str, sources_out: dict[str, str]):
             "topic": safe_topic,
             "time_range": safe_time_range,
             "max_results": 6,
+            "exclude_domains": ["instagram.com", "tiktok.com", "pinterest.com"],
         }
         req = urllib.request.Request(
             TAVILY_SEARCH_URL,
@@ -244,38 +260,286 @@ def generate_briefing(today_str: str) -> str:
     return full_md
 
 
-def render_email_html(md_text: str, today_str: str) -> str:
-    body_html = markdown.markdown(
-        md_text,
-        extensions=["extra", "sane_lists", "nl2br"],
+def _get_section_style(title: str) -> dict[str, str]:
+    lower = title.lower()
+    for keywords, style in SECTION_STYLES:
+        if any(k in lower for k in keywords):
+            return style
+    return DEFAULT_SECTION_STYLE
+
+
+def _domain_from_url(url: str) -> str:
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def _inline_md_to_html(text: str, link_color: str = "#2563eb") -> str:
+    """Convert inline Markdown (links, bold, italic, code) to email-safe HTML."""
+    tokens: list[str] = []
+
+    def stash(html_snippet: str) -> str:
+        idx = len(tokens)
+        tokens.append(html_snippet)
+        return f"\x00{idx}\x00"
+
+    # Links: [label](url)
+    def replace_link(match: re.Match[str]) -> str:
+        label = html.escape(match.group(1))
+        url = html.escape(match.group(2).strip(), quote=True)
+        return stash(
+            f'<a href="{url}" target="_blank" style="color:{link_color};'
+            f'text-decoration:none;border-bottom:1px solid #bfdbfe;font-weight:500;'
+            f'word-break:break-word;overflow-wrap:anywhere;">{label}</a>'
+        )
+
+    # Inline code: `code`
+    def replace_code(match: re.Match[str]) -> str:
+        code = html.escape(match.group(1))
+        return stash(
+            f'<code style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;'
+            f'font-size:13px;background-color:#f1f5f9;color:#0f172a;padding:1px 5px;'
+            f'border-radius:4px;word-break:break-word;">{code}</code>'
+        )
+
+    raw = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", replace_link, text)
+    raw = re.sub(r"`([^`]+)`", replace_code, raw)
+    raw = html.escape(raw)
+    # Bold **text**
+    raw = re.sub(
+        r"\*\*(.+?)\*\*",
+        r'<strong style="color:#0f172a;font-weight:700;">\1</strong>',
+        raw,
     )
+    # Italic *text*
+    raw = re.sub(r"(?<!\*)\*([^*]+?)\*(?!\*)", r"<em>\1</em>", raw)
+
+    for idx, snippet in enumerate(tokens):
+        raw = raw.replace(f"\x00{idx}\x00", snippet)
+    return raw
+
+
+def _parse_briefing_sections(md_text: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Parse briefing Markdown into [(section_title, [(kind, content), ...]), ...].
+
+    kind is one of: 'bullet', 'numbered', 'para'.
+    Skips the top-level '# Daily AI Briefing' H1 and horizontal rules.
+    """
+    sections: list[tuple[str, list[tuple[str, str]]]] = []
+    current_title = ""
+    current_items: list[tuple[str, str]] = []
+
+    def flush() -> None:
+        if current_title or current_items:
+            sections.append((current_title, current_items[:]))
+
+    for raw_line in md_text.splitlines():
+        line = raw_line.strip()
+        if not line or re.fullmatch(r"-{3,}|\*{3,}", line):
+            continue
+        if line.startswith("# ") and not line.startswith("## "):
+            # Skip duplicate H1 (shown in hero banner)
+            continue
+        heading_match = re.match(r"^#{2,4}\s+(.+)$", line)
+        if heading_match:
+            flush()
+            current_title = heading_match.group(1).strip()
+            current_items = []
+            continue
+
+        bullet_match = re.match(r"^[-*•]\s+(.+)$", line)
+        if bullet_match:
+            current_items.append(("bullet", bullet_match.group(1).strip()))
+            continue
+
+        num_match = re.match(r"^(\d+)[.)]\s+(.+)$", line)
+        if num_match:
+            current_items.append(("numbered", num_match.group(2).strip()))
+            continue
+
+        current_items.append(("para", line))
+
+    flush()
+    return sections
+
+
+def _extract_preheader(sections: list[tuple[str, list[tuple[str, str]]]]) -> str:
+    """Pull a concise first headline for Gmail's inbox preview text."""
+    for title, items in sections:
+        if "headline" in title.lower() or "tl;dr" in title.lower():
+            for _, text in items:
+                plain = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+                plain = re.sub(r"[*_`]", "", plain).strip()
+                if plain:
+                    return plain[:140]
+    return "Your daily digest covering AI releases, DevOps, AI-DLC, software factories, and notable people."
+
+
+def _render_section_card(title: str, items: list[tuple[str, str]]) -> str:
+    style = _get_section_style(title)
+    is_sources = "sources" in title.lower()
+    accent = style["accent"]
+    card_bg = style["bg"]
+    badge_bg = style["badge_bg"]
+    badge_fg = style["badge_fg"]
+    icon = style["icon"]
+    tag = style["tag"]
+    safe_title = html.escape(title)
+
+    rows_html: list[str] = []
+    num_counter = 0
+
+    for idx, (kind, content) in enumerate(items):
+        is_last = idx == len(items) - 1
+        border_bottom = "none" if is_last else "1px solid #e2e8f0"
+
+        if is_sources:
+            link_match = re.match(r"^\[([^\]]+)\]\((https?://[^)\s]+)\)$", content.strip())
+            if link_match:
+                src_title = html.escape(link_match.group(1).strip())
+                src_url = html.escape(link_match.group(2).strip(), quote=True)
+                domain = html.escape(_domain_from_url(link_match.group(2).strip()))
+                rows_html.append(
+                    f'<tr><td style="padding:10px 0;border-bottom:{border_bottom};">'
+                    f'<a href="{src_url}" target="_blank" style="display:block;text-decoration:none;'
+                    f'color:#0f172a;font-size:14px;font-weight:500;line-height:1.4;'
+                    f'word-break:break-word;overflow-wrap:anywhere;">{src_title}</a>'
+                    f'<div style="font-size:12px;color:#64748b;margin-top:2px;">{domain} &#8599;</div>'
+                    f"</td></tr>"
+                )
+            else:
+                rows_html.append(
+                    f'<tr><td style="padding:8px 0;border-bottom:{border_bottom};'
+                    f'font-size:13px;color:#475569;line-height:1.45;word-break:break-word;">'
+                    f"{_inline_md_to_html(content)}</td></tr>"
+                )
+        elif kind == "numbered":
+            num_counter += 1
+            rows_html.append(
+                f'<tr><td style="padding:11px 0;border-bottom:{border_bottom};">'
+                f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>'
+                f'<td valign="top" width="32" style="padding-top:2px;">'
+                f'<div style="width:22px;height:22px;line-height:22px;text-align:center;'
+                f'border-radius:999px;background-color:{accent};color:#ffffff;'
+                f'font-size:12px;font-weight:700;">{num_counter}</div></td>'
+                f'<td valign="top" style="font-size:15px;line-height:1.58;color:#1e293b;'
+                f'word-break:break-word;overflow-wrap:anywhere;">'
+                f"{_inline_md_to_html(content)}</td>"
+                f"</tr></table></td></tr>"
+            )
+        elif kind == "bullet":
+            rows_html.append(
+                f'<tr><td style="padding:11px 0;border-bottom:{border_bottom};">'
+                f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr>'
+                f'<td valign="top" width="16" style="padding-top:7px;">'
+                f'<div style="width:6px;height:6px;border-radius:999px;background-color:{accent};"></div></td>'
+                f'<td valign="top" style="font-size:15px;line-height:1.58;color:#1e293b;'
+                f'word-break:break-word;overflow-wrap:anywhere;">'
+                f"{_inline_md_to_html(content)}</td>"
+                f"</tr></table></td></tr>"
+            )
+        else:
+            rows_html.append(
+                f'<tr><td style="padding:9px 0;border-bottom:{border_bottom};'
+                f'font-size:15px;line-height:1.58;color:#1e293b;'
+                f'word-break:break-word;overflow-wrap:anywhere;">'
+                f"{_inline_md_to_html(content)}</td></tr>"
+            )
+
+    header_block = ""
+    if safe_title:
+        header_block = (
+            f'<div style="margin-bottom:8px;">'
+            f'<span style="display:inline-block;background-color:{badge_bg};color:{badge_fg};'
+            f'font-size:11px;font-weight:700;letter-spacing:0.06em;padding:3px 9px;'
+            f'border-radius:999px;text-transform:uppercase;">{icon}&nbsp; {tag}</span>'
+            f"</div>"
+            f'<h2 style="margin:0 0 8px 0;font-size:18px;font-weight:700;line-height:1.3;'
+            f'color:#0f172a;">{safe_title}</h2>'
+        )
+
+    return (
+        f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
+        f'class="card" style="margin:0 0 14px 0;background-color:{card_bg};'
+        f'border:1px solid #e2e8f0;border-left:4px solid {accent};border-radius:12px;'
+        f'overflow:hidden;">'
+        f'<tr><td class="card-pad" style="padding:18px 18px 12px 18px;">'
+        f"{header_block}"
+        f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0">'
+        f'{"".join(rows_html)}'
+        f"</table>"
+        f"</td></tr></table>"
+    )
+
+
+def render_email_html(md_text: str, today_str: str) -> str:
+    sections = _parse_briefing_sections(md_text)
+    preheader = html.escape(_extract_preheader(sections))
+    cards_html = "\n".join(_render_section_card(title, items) for title, items in sections)
+    repo_url = "https://github.com/iyas311/daily-ai-briefing/blob/main/digests/" + today_str + ".md"
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Daily AI Briefing — {today_str}</title>
+  <meta name="color-scheme" content="light" />
+  <meta name="supported-color-schemes" content="light" />
+  <title>Daily AI Briefing &mdash; {today_str}</title>
+  <style>
+    body, table, td, a {{ -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }}
+    table, td {{ mso-table-lspace: 0pt; mso-table-rspace: 0pt; border-collapse: collapse; }}
+    @media only screen and (max-width: 600px) {{
+      .outer-pad {{ padding: 10px 8px !important; }}
+      .hero-pad {{ padding: 20px 16px !important; border-radius: 12px !important; }}
+      .hero-title {{ font-size: 21px !important; }}
+      .card {{ border-radius: 10px !important; margin-bottom: 12px !important; }}
+      .card-pad {{ padding: 15px 14px 8px 14px !important; }}
+      .footer-pad {{ padding: 14px 12px !important; }}
+    }}
+  </style>
 </head>
-<body style="margin:0;padding:0;background-color:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1f2937;line-height:1.6;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f4f5f7;padding:24px 12px;">
+<body style="margin:0;padding:0;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1e293b;">
+  <!-- Hidden inbox preview text -->
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;mso-hide:all;">
+    {preheader}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;
+  </div>
+
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f1f5f9;">
     <tr>
-      <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:720px;background-color:#ffffff;border-radius:10px;border:1px solid #e5e7eb;overflow:hidden;">
+      <td align="center" class="outer-pad" style="padding:20px 12px;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:640px;width:100%;">
+          <!-- Hero Header -->
           <tr>
-            <td style="background-color:#111827;color:#ffffff;padding:20px 28px;">
-              <div style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;color:#9ca3af;">Daily Intelligence Digest</div>
-              <div style="font-size:22px;font-weight:700;margin-top:4px;">AI, DevOps, AI-DLC &amp; Software Factories</div>
-              <div style="font-size:13px;color:#d1d5db;margin-top:4px;">{today_str} &middot; Generated with live AI web search</div>
+            <td style="padding-bottom:14px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:linear-gradient(135deg,#0f172a 0%,#1e293b 100%);background-color:#0f172a;border-radius:14px;overflow:hidden;">
+                <tr>
+                  <td class="hero-pad" style="padding:24px 22px;color:#ffffff;">
+                    <div style="margin-bottom:10px;">
+                      <span style="display:inline-block;background-color:#334155;color:#e2e8f0;font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;padding:4px 10px;border-radius:999px;">&#128240; Daily AI Briefing &middot; {today_str}</span>
+                    </div>
+                    <h1 class="hero-title" style="margin:0;font-size:24px;font-weight:800;line-height:1.25;color:#ffffff;letter-spacing:-0.01em;">AI, DevOps, AI-DLC &amp; Software Factories</h1>
+                    <p style="margin:8px 0 0 0;font-size:14px;line-height:1.45;color:#cbd5e1;">Curated with live AI web search &middot; Optimized for quick mobile reading</p>
+                  </td>
+                </tr>
+              </table>
             </td>
           </tr>
+
+          <!-- Section Cards -->
           <tr>
-            <td style="padding:24px 28px;font-size:15px;">
-              {body_html}
+            <td>
+              {cards_html}
             </td>
           </tr>
+
+          <!-- Footer -->
           <tr>
-            <td style="background-color:#f9fafb;border-top:1px solid #e5e7eb;padding:14px 28px;font-size:12px;color:#6b7280;">
-              Sent automatically by your GitHub Actions Daily AI Briefing workflow.
+            <td class="footer-pad" align="center" style="padding:14px 16px 24px 16px;font-size:12px;line-height:1.5;color:#64748b;">
+              <a href="{repo_url}" target="_blank" style="display:inline-block;background-color:#0f172a;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 16px;border-radius:8px;margin-bottom:10px;">Read on GitHub &#8599;</a><br />
+              Sent automatically every day at 7:00 PM IST by your GitHub Actions workflow.
             </td>
           </tr>
         </table>
@@ -318,13 +582,22 @@ def main() -> int:
     now_ist = dt.datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
     dry_run = os.environ.get("DRY_RUN", "false").strip().lower() in {"1", "true", "yes"}
+    resend_latest = os.environ.get("RESEND_LATEST", "false").strip().lower() in {"1", "true", "yes"}
 
-    briefing_md = generate_briefing(today_str)
-
-    DIGESTS_DIR.mkdir(parents=True, exist_ok=True)
-    digest_path = DIGESTS_DIR / f"{today_str}.md"
-    digest_path.write_text(briefing_md, encoding="utf-8")
-    print(f"Saved digest to {digest_path}.")
+    if resend_latest:
+        existing = sorted(DIGESTS_DIR.glob("*.md"), reverse=True)
+        if not existing:
+            raise RuntimeError("No saved digest found in digests/ to resend.")
+        digest_path = existing[0]
+        today_str = digest_path.stem
+        briefing_md = digest_path.read_text(encoding="utf-8")
+        print(f"Re-sending saved digest {digest_path} with updated mobile HTML layout...")
+    else:
+        briefing_md = generate_briefing(today_str)
+        DIGESTS_DIR.mkdir(parents=True, exist_ok=True)
+        digest_path = DIGESTS_DIR / f"{today_str}.md"
+        digest_path.write_text(briefing_md, encoding="utf-8")
+        print(f"Saved digest to {digest_path}.")
 
     if dry_run:
         print("DRY_RUN is enabled; skipping email send.")
