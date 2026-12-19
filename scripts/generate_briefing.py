@@ -110,7 +110,7 @@ def generate_briefing(today_str: str) -> str:
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is required.")
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     previous_context = load_recent_digests(today_str)
     prompt = build_prompt(today_str, previous_context)
 

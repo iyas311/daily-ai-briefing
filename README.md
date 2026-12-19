@@ -37,7 +37,7 @@ Go to your repo → **Settings → Secrets and variables → Actions → New rep
 
 > **Note on Google Search Grounding:** Check your Google AI Studio project quota/tier to confirm programmatic Google Search grounding is enabled for your key.
 
-*(Optional)* Under **Variables**, you can add `GEMINI_MODEL` to override the default (`gemini-2.5-flash`).
+*(Optional)* Under **Variables**, you can add `GEMINI_MODEL` to override the default (`gemini-3.5-flash-lite`).
 
 ### 3. Test it right away
 Go to **Actions → Daily AI Briefing → Run workflow** and click **Run workflow**.
