@@ -2,7 +2,7 @@
 
 Runs every day at **7:00 PM IST** (`30 13 * * *` UTC) in GitHub Actions — **your laptop does not need to be on**.
 
-It uses the **Gemini API with Google Search grounding** (`google-genai` SDK) so the **AI itself** searches the live web (no RSS feeds or manual scrapers), deduplicates against your last 3 saved digests, archives `digests/YYYY-MM-DD.md` in the repo, and emails you a formatted HTML digest via Gmail SMTP.
+It uses the **Gemini API** (`google-genai` SDK) with **agentic Tavily web search** (100% free tier, no credit card — Gemini itself decides what queries to run, up to 8 searches/day) or falls back to Google Search grounding if `TAVILY_API_KEY` is omitted. It deduplicates against your last 3 saved digests, archives `digests/YYYY-MM-DD.md` in the repo, and emails you a formatted HTML digest via Gmail SMTP.
 
 ## What It Covers
 - Top Headlines (TL;DR)
@@ -30,7 +30,8 @@ Go to your repo → **Settings → Secrets and variables → Actions → New rep
 
 | Secret Name | Value |
 | --- | --- |
-| `GEMINI_API_KEY` | Your API key from [Google AI Studio](https://aistudio.google.com/) |
+| `GEMINI_API_KEY` | Your free API key from [Google AI Studio](https://aistudio.google.com/api-keys) |
+| `TAVILY_API_KEY` | Your free API key from [Tavily](https://app.tavily.com/home) (1,000 searches/month free, no card) |
 | `GMAIL_ADDRESS` | Your Gmail address (sender, and default recipient) |
 | `GMAIL_APP_PASSWORD` | A 16-character [Google App Password](https://myaccount.google.com/apppasswords) (requires 2-Step Verification; do **not** use your normal Gmail password) |
 | `RECIPIENT_EMAIL` | *(Optional)* A different inbox to receive the briefing |

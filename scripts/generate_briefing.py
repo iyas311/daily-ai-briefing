@@ -1,12 +1,15 @@
-"""Generate a daily AI briefing using Gemini Google Search grounding and email it."""
+"""Generate a daily AI briefing using Gemini live web search (Tavily tool or Google Search grounding) and email it."""
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import smtplib
 import ssl
 import sys
+import urllib.error
+import urllib.request
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -19,6 +22,9 @@ IST = dt.timezone(dt.timedelta(hours=5, minutes=30), name="IST")
 DIGESTS_DIR = Path("digests")
 MAX_PREVIOUS_DIGESTS = 3
 MAX_PREVIOUS_CHARS = 6000
+MAX_TAVILY_CALLS = 8
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 
 def load_recent_digests(current_date: str) -> str:
@@ -51,7 +57,7 @@ def load_recent_digests(current_date: str) -> str:
     return "\n\n".join(sections)
 
 
-def build_prompt(today_str: str, previous_context: str) -> str:
+def build_prompt(today_str: str, previous_context: str, using_tavily: bool) -> str:
     dedup_block = ""
     if previous_context:
         dedup_block = f"""
@@ -59,9 +65,15 @@ def build_prompt(today_str: str, previous_context: str) -> str:
 {previous_context}
 """
 
+    search_instruction = (
+        f"Use the `search_web` tool (up to {MAX_TAVILY_CALLS} targeted searches — aim for 5-7 focused queries covering all sections, using `time_range='day'` or `'week'` and `topic='news'` or `'general'`) to research the **latest news, launches, features, articles, tools, and notable people from the past 24-48 hours** (prioritize verified, fresh items with direct links)."
+        if using_tavily
+        else "Use live **Google Search** to research the **latest news, launches, features, articles, tools, and notable people from the past 24-48 hours** (prioritize verified, fresh items with direct links)."
+    )
+
     return f"""You are an expert AI & DevOps technology analyst preparing a concise, high-signal daily briefing for **{today_str} (IST)**.
 
-Use live **Google Search** to research the **latest news, launches, features, articles, tools, and notable people from the past 24-48 hours** (prioritize verified, fresh items with direct links).
+{search_instruction}
 
 Cover these exact sections in Markdown:
 1. **Top Headlines (TL;DR)** — 3-5 bullet takeaways explaining what matters most today.
@@ -76,13 +88,13 @@ Formatting & quality rules:
 - Run multiple targeted web searches across all topics above before writing.
 - Cite concrete dates and inline Markdown links to primary sources whenever available.
 - If a section genuinely has little breaking news in the last 24-48 hours, include the most significant recent development from the past week and label its date clearly rather than fabricating news.
-- Never invent URLs, quotes, or product names.
+- Never invent URLs, quotes, or product names — only use URLs returned by search.
 - Keep it crisp, scannable, and practical (no fluff).
 {dedup_block}"""
 
 
-def extract_sources(response: types.GenerateContentResponse) -> list[tuple[str, str]]:
-    """Extract unique (title, url) pairs from Gemini grounding metadata."""
+def extract_grounding_sources(response: types.GenerateContentResponse) -> list[tuple[str, str]]:
+    """Extract unique (title, url) pairs from Gemini Google Search grounding metadata."""
     sources: list[tuple[str, str]] = []
     seen_urls: set[str] = set()
 
@@ -105,39 +117,127 @@ def extract_sources(response: types.GenerateContentResponse) -> list[tuple[str, 
     return sources
 
 
+def make_tavily_tool(tavily_api_key: str, sources_out: dict[str, str]):
+    """Build a Gemini-callable live web search tool backed by Tavily's REST API."""
+    state = {"calls": 0}
+
+    def search_web(query: str, time_range: str = "week", topic: str = "general") -> str:
+        """Search the live web using Tavily and return titles, URLs, publish dates, and snippets.
+
+        Args:
+            query: Focused web search query.
+            time_range: Recency filter — one of "day", "week", or "month".
+            topic: Search category — "news" for breaking news or "general" for broader tech coverage.
+        """
+        if state["calls"] >= MAX_TAVILY_CALLS:
+            return (
+                f"Search limit reached ({MAX_TAVILY_CALLS} calls). "
+                "Stop searching and write the complete briefing now using the results already gathered."
+            )
+
+        state["calls"] += 1
+        safe_time_range = time_range if time_range in {"day", "week", "month"} else "week"
+        safe_topic = topic if topic in {"general", "news"} else "general"
+
+        payload = {
+            "query": query,
+            "search_depth": "basic",
+            "topic": safe_topic,
+            "time_range": safe_time_range,
+            "max_results": 6,
+        }
+        req = urllib.request.Request(
+            TAVILY_SEARCH_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {tavily_api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+
+        print(f"  [Tavily {state['calls']}/{MAX_TAVILY_CALLS}] query={query!r} time_range={safe_time_range} topic={safe_topic}")
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            return f"Tavily search failed (HTTP {exc.code}): {err_body}"
+        except Exception as exc:
+            return f"Tavily search failed: {exc}"
+
+        results = data.get("results") or []
+        if not results:
+            return f"No results found for query: {query}"
+
+        lines: list[str] = []
+        for idx, item in enumerate(results, start=1):
+            title = (item.get("title") or "Untitled").strip()
+            url = (item.get("url") or "").strip()
+            published = (item.get("published_date") or "").strip()
+            snippet = (item.get("content") or "").strip().replace("\n", " ")[:450]
+            if url and url not in sources_out:
+                sources_out[url] = title
+            date_part = f" (published: {published})" if published else ""
+            lines.append(f"{idx}. {title}{date_part}\n   URL: {url}\n   Snippet: {snippet}")
+
+        return "\n".join(lines)
+
+    return search_web
+
+
 def generate_briefing(today_str: str) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is required.")
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    tavily_api_key = os.environ.get("TAVILY_API_KEY", "").strip()
+    model = os.environ.get("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
     previous_context = load_recent_digests(today_str)
-    prompt = build_prompt(today_str, previous_context)
-
     client = genai.Client(api_key=api_key)
-    config = types.GenerateContentConfig(
-        tools=[types.Tool(google_search=types.GoogleSearch())],
-        temperature=0.2,
-    )
 
-    print(f"Generating briefing for {today_str} using model '{model}' with Google Search grounding...")
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=config,
-    )
+    if tavily_api_key:
+        print(f"Generating briefing for {today_str} using model '{model}' with Tavily agentic web search...")
+        collected_sources: dict[str, str] = {}
+        search_tool = make_tavily_tool(tavily_api_key, collected_sources)
+        prompt = build_prompt(today_str, previous_context, using_tavily=True)
+        config = types.GenerateContentConfig(
+            tools=[search_tool],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                maximum_remote_calls=MAX_TAVILY_CALLS,
+            ),
+            temperature=0.2,
+        )
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=config,
+        )
+        sources = [(title, url) for url, title in collected_sources.items()]
+    else:
+        print(f"Generating briefing for {today_str} using model '{model}' with Google Search grounding...")
+        prompt = build_prompt(today_str, previous_context, using_tavily=False)
+        config = types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.2,
+        )
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=config,
+        )
+        sources = extract_grounding_sources(response)
 
     text = (getattr(response, "text", None) or "").strip()
     if not text:
         raise RuntimeError("Gemini returned an empty response.")
 
-    sources = extract_sources(response)
     header = f"# Daily AI Briefing — {today_str}\n\n"
     full_md = text if text.lstrip().startswith("# ") else header + text
 
     if sources:
         source_lines = "\n".join(f"- [{title}]({url})" for title, url in sources)
-        full_md = f"{full_md}\n\n---\n\n## Grounded Sources\n\n{source_lines}\n"
+        full_md = f"{full_md}\n\n---\n\n## Sources\n\n{source_lines}\n"
     else:
         full_md = f"{full_md}\n"
 
